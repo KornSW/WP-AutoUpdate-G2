@@ -44,6 +44,11 @@ INFRASTRUCTURE_DIRECTORIES = {
     ".github",
     ".kvu",
     "doc",
+    "docs",
+    "js",
+    "dotnet",
+    "skills",
+    "node_modules",
     "dist",
     "__pycache__",
 }
@@ -69,39 +74,37 @@ def is_plugin_entry(path: Path) -> bool:
 
 
 def detect_entries() -> list[Path]:
-    root_entries = sorted(path for path in ROOT.glob("*.php") if is_plugin_entry(path))
+    # Mixed-stack repositories have one explicit WordPress source root.
+    # Preserve the original root/one-level discovery for standalone plugins.
+    wp_root = ROOT / "wp"
+    if wp_root.is_dir():
+        root_entries = []
+        directories = sorted(wp_root.iterdir())
+    else:
+        root_entries = sorted(path for path in ROOT.glob("*.php") if is_plugin_entry(path))
+        directories = sorted(ROOT.iterdir())
 
-    directory_entries: list[Path] = []
-    for directory in sorted(ROOT.iterdir()):
-        if not directory.is_dir():
+    directory_entries = []
+    for directory in directories:
+        if not directory.is_dir() or directory.name.startswith(".") or directory.name in INFRASTRUCTURE_DIRECTORIES:
             continue
-        if directory.name.startswith(".") or directory.name in INFRASTRUCTURE_DIRECTORIES:
-            continue
-
+        if directory.is_symlink():
+            fail(f"Symlink plugin directory is not supported: {directory}")
         entries = sorted(path for path in directory.glob("*.php") if is_plugin_entry(path))
         if len(entries) > 1:
-            listing = "\n".join(f" - {path.relative_to(ROOT)}" for path in entries)
-            fail(
-                f"Multiple WordPress plugin entry files found in top-level directory '{directory.name}'. "
-                "Each plugin directory must contain exactly one Plugin Name header:\n" + listing
-            )
-        if entries:
-            directory_entries.extend(entries)
-
+            fail(f"Multiple plugin entries in {directory.relative_to(ROOT)}")
+        directory_entries.extend(entries)
     candidates = root_entries + directory_entries
     if not candidates:
-        fail("No WordPress plugin entry file found in repository root or one top-level plugin directory.")
-
-    if len(root_entries) > 1:
-        listing = "\n".join(f" - {path.relative_to(ROOT)}" for path in root_entries)
-        fail("Multiple root-level WordPress plugin entry files are not supported:\n" + listing)
-
-    if root_entries and len(candidates) > 1:
-        fail(
-            "A root-level plugin cannot be released together with plugin directories. "
-            "For multi-plugin repositories, place every plugin in its own top-level directory."
-        )
-
+        fail("No WordPress plugin found in selected discovery scope.")
+    if root_entries and len(candidates) != 1:
+        fail("Root-level plugin cannot coexist with other plugin entries.")
+    slugs = [p.parent.name if p.parent != ROOT else p.stem for p in candidates]
+    if len(set(slugs)) != len(slugs):
+        fail("Duplicate plugin slugs.")
+    for entry in candidates:
+        if entry.is_symlink():
+            fail(f"Symlink plugin entry is not supported: {entry}")
     return candidates
 
 
@@ -363,8 +366,8 @@ def classify(changes: list[str], previous: tuple[int, int, int]):
         # Markdown changelog or directly from a Git commit subject.
         # Recognition is case-insensitive and permits any amount of
         # whitespace between the two words, including no whitespace.
-        is_breaking_change = re.search(r"breaking\\s*change", change, re.IGNORECASE) is not None
-        is_new_feature = re.search(r"new\\s*feature", change, re.IGNORECASE) is not None
+        is_breaking_change = re.search(r"breaking\s*change", change, re.IGNORECASE) is not None
+        is_new_feature = re.search(r"new\s*feature", change, re.IGNORECASE) is not None
 
         if is_breaking_change:
             group = "major"
@@ -430,12 +433,14 @@ def build_zip(plugin_dir: Path, slug: str) -> Path:
     if zip_path.exists():
         zip_path.unlink()
 
-    ignored_names = {".git", ".github", ".kvu", "doc", "dist", "__pycache__"}
+    ignored_names = {".git", ".github", ".kvu", ".agents", "doc", "docs", "dist", "__pycache__", "node_modules", "tests", "bin", "obj"}
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for path in plugin_dir.rglob("*"):
+            if path.is_symlink():
+                fail(f"Symlink in plugin package: {path}")
             if not path.is_file():
                 continue
-            if any(part in ignored_names for part in path.relative_to(plugin_dir).parts):
+            if any(part.startswith(".") or part in ignored_names for part in path.relative_to(plugin_dir).parts):
                 continue
             arcname = f"{slug}/{path.relative_to(plugin_dir).as_posix()}"
             zf.write(path, arcname)
